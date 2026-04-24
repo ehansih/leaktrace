@@ -1,0 +1,10 @@
+config.yaml
+ledger.db
+issued/
+master/
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.log
+.DS_Store
