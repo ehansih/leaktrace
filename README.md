@@ -1,134 +1,164 @@
 # leaktrace
 
-Per-recipient document watermarking + forensic leak attribution.
+**Per-recipient document watermarking + forensic leak attribution.**
 
-Every recipient gets a file that is **cryptographically unique** to them.
-If that file leaks, `leaktrace attribute` tells you exactly who it came from —
-even after the leaker re-exported the PDF, stripped its metadata, or tried to
-wash it.
+Every recipient of your document gets a copy that is **cryptographically unique** to them. If any copy leaks, `leaktrace attribute` tells you exactly who it came from — even after the leaker re-exported the PDF, stripped metadata, or cropped the footer.
+
+![leaktrace hero](docs/img/01_hero.png)
+
+---
 
 ## How it works
 
-Each issued copy carries **four independent markers**, so the leaker must
-neutralise every one of them to escape attribution.
+You feed `leaktrace` three things: a **master document** (`.docx`), a **recipients CSV**, and a **private secret key**. It produces one uniquely-watermarked PDF per recipient, and records every issue in a local SQLite ledger.
 
-| Layer | Location | Survives… |
-|---|---|---|
-| 1. Visible footer | Every page: `Issued to: NAME · COMPANY · #ID` | re-export, metadata strip |
-| 2. PDF metadata | Custom keys: `LeaktraceId`, `LeaktraceIssuedAt` | re-export |
-| 3. Invisible HMAC | White-on-white 1pt text with full HMAC-SHA256 | re-export, metadata strip |
-| 4. LSB watermark | Least-significant-bits of a cover image (PNG) | re-export, metadata strip, light recompression |
-| 5. File SHA-256 | Hash of the exact delivered file | the recipient not re-saving |
+Each issued copy carries **four independent marker layers**. A leaker would have to defeat every one of them to escape attribution.
 
-IDs are `HMAC-SHA256(secret_key, email.lower())[:8]` — deterministic per
-recipient, unforgeable without the secret.
+![four markers](docs/img/02_markers.png)
+
+| # | Layer | Survives | Loses to |
+|---|---|---|---|
+| 1 | **Visible footer** — `Issued to: NAME · COMPANY · #ID` on every page | re-export, metadata strip | cropping |
+| 2 | **PDF metadata** — custom `LeaktraceId` key in the PDF Info dict | re-export | `exiftool -all=` |
+| 3 | **Invisible HMAC** — white-on-white 1pt text carrying the full HMAC-SHA256 | metadata strip, re-export | retyping, OCR-only export |
+| 4 | **Image LSB** — recipient ID encoded in the least-significant-bits of a cover-image PNG | re-export, metadata strip, light recompression | full image replacement |
+| — | **File SHA-256** — hash of the exact delivered file (auto-consequence of per-recipient content) | pass-along | recipient re-saving |
+
+IDs are `HMAC-SHA256(secret_key, email.lower())[:8]` — **deterministic** (same email → same ID), **unforgeable** (nobody can craft an ID without the secret), and **compact** (8 hex chars).
+
+---
+
+## Attribution flow
+
+When a leaked file turns up, `leaktrace attribute leaked.pdf` runs four independent probes and cross-references them against the ledger:
+
+![attribution flow](docs/img/03_attribution_flow.png)
+
+If any single probe hits, attribution is possible. If multiple hit, confidence approaches 100 %.
+
+---
 
 ## Install
 
 ```bash
+git clone https://github.com/ehansih/leaktrace.git
+cd leaktrace
 pip install -r requirements.txt
-# plus: libreoffice, qpdf (on Ubuntu: apt install libreoffice qpdf)
+# plus system tools:
+#   Ubuntu/Debian:  sudo apt install libreoffice qpdf
+#   macOS (brew):   brew install libreoffice qpdf
 ```
+
+Python 3.10+. Dependencies: `python-docx`, `pypdf`, `Pillow` (see `requirements.txt`).
+
+---
 
 ## Quick start
 
 ```bash
-# 1) one-time setup — generates secret_key + ledger.db
+# 1) one-time setup — generates secret_key + creates ledger.db
 python3 leaktrace.py init
 
-# 2) issue per-recipient PDFs
+# 2) issue per-recipient PDFs from a master DOCX + a CSV of recipients
 python3 leaktrace.py issue master.docx recipients.csv
 
-# 3) when a leaked file surfaces
-python3 leaktrace.py attribute suspicious.pdf
+# 3) when a leaked file surfaces, attribute it
+python3 leaktrace.py attribute leaked.pdf
 ```
 
-### recipients.csv format
+### Example session
+
+![demo terminal](docs/img/04_demo_terminal.png)
+
+### `recipients.csv` format
 
 ```csv
 name,email,company
 Jane Doe,jane@acme.com,Acme Corp
 Raj Patel,raj@bharatnet.in,BharatNet
+Maria Garcia,maria@eu-reg.eu,EU Regulator
 ```
 
-`company` is optional. `email` is the identity anchor — the same email always
-yields the same ID.
+`company` is optional. `email` is the identity anchor — the same email always yields the same ID across runs.
 
-### Example attribution
+---
 
-```
-$ python3 leaktrace.py attribute leaked.pdf
+## Survivability against common attacks
 
-Attributing: leaked.pdf
-Size:        1184.3 KB
-SHA-256:     a4dd927c121f01aaad41b0008a08f2f2e0cc7e7dfa4ad94ef3228a8ed45cd630
-------------------------------------------------------------------------
+Every attack defeats some markers — **no single attack defeats all four**. The only full-escape requires retyping the entire document by hand, at which point the leaker is leaking their own transcription, not yours.
 
-  ✓ MATCH — Raj Patel  <raj.patel@bharatnet.in>  (BharatNet)
-    Recipient ID : #C90C870D
-    Issued       : 2026-04-24T06:47:48+00:00
-    Confidence   : 100.0%  (4 independent markers)
-       · PDF metadata (LeaktraceId)
-       · invisible HMAC in body text
-       · visible footer ID
-       · LSB watermark in image p000_i03_Im4.png
-```
+![threat matrix](docs/img/05_threat_matrix.png)
 
-## Subcommands
+*Verified end-to-end:* tested against `qpdf --decrypt`, `exiftool -all=`, and combined attacks on a real 22-page whitepaper. All retained 100 % confidence attribution.
+
+---
+
+## Commands
 
 | Command | Purpose |
 |---|---|
-| `init` | Generate `secret_key` + create `ledger.db` |
-| `issue <docx> <csv>` | Produce personalised PDFs for each recipient |
-| `attribute <pdf>` | Identify the source of a leaked file |
-| `ledger` | List all issued copies |
-| `ledger --show ID` | Inspect one recipient's record |
-| `ledger --remove ID` | Delete a recipient from the ledger |
+| `leaktrace init` | Generate `secret_key` + create `ledger.db` (one-time) |
+| `leaktrace issue <docx> <csv>` | Produce personalised PDFs for each recipient |
+| `leaktrace attribute <pdf>` | Identify the source of a leaked file |
+| `leaktrace ledger` | List all issued copies |
+| `leaktrace ledger --show ID` | Inspect one recipient's full record |
+| `leaktrace ledger --remove ID` | Delete a recipient from the ledger |
+
+### Output per issued copy
+
+Every PDF in `./issued/` is also **AES-256 encrypted** via `qpdf` (PDF 2.0 / R=6):
+
+- Opens freely — no password required to read
+- Blocked: copy / extract / modify / assemble / annotate / high-res print
+- Allowed: reading, low-res print, screen-reader access (for accessibility compliance)
+
+---
 
 ## Security model
 
-- **`config.yaml` is the crown jewel.** It holds `secret_key`. Anyone with
-  the key can forge IDs pointing at other recipients. Keep it offline,
-  back it up separately, and `chmod 600` it (leaktrace does this on init).
-- **`ledger.db` is sensitive but not catastrophic.** It maps IDs to emails;
-  losing it means you can still prove "this copy was issued by us" but not
-  to whom.
-- **Disclose the watermark.** Add a line on your cover page: *"This copy is
-  uniquely watermarked for leak attribution."* This makes the tracking
-  lawful under GDPR / DPDP / CCPA and deters the vast majority of casual
-  leaks.
-
-## Output protections applied to every issued PDF
-
-- AES-256 encryption (qpdf R=6)
-- No open password (readers can view freely)
-- Copy / extract / modify / assemble / annotate: blocked
-- High-resolution printing: blocked
-- Low-resolution printing + screen-reader access: allowed
-
-## Limitations — what it does NOT defend against
-
-- **Retyping** — leaker manually transcribes the document. Kills all text-based
-  markers. Image-LSB marker still survives unless the diagrams are also redrawn.
-- **Low-resolution re-screenshotting** — kills LSB + metadata, but visible
-  footer survives if the leaker forgets to crop it.
-- **Document reconstruction from an LLM summary** — by definition, no content
-  of yours survives, so nothing to attribute.
-
-Nothing stops a determined leaker with unlimited effort. The goal is to make
-attribution cheap for you and stripping cheap for nobody.
-
-## Files written
-
-| Path | What | Commit? |
+| Artifact | Sensitivity | Gitignored? |
 |---|---|---|
-| `config.yaml` | Secret key + issuer name | **No** — gitignored |
-| `ledger.db` | Recipient → ID mapping | **No** — gitignored |
-| `issued/TASAF_v1.1_<ID>.pdf` | Personalised PDFs | **No** — gitignored |
-| `master/emblem_base.png` | Extracted base image (for LSB) | **No** |
-| `leaktrace.py` | The tool itself | Yes |
-| `requirements.txt`, `README.md`, `.gitignore` | | Yes |
+| `config.yaml` (holds `secret_key`) | **Crown jewel** — anyone with this can forge IDs | Yes |
+| `ledger.db` | Sensitive — maps IDs to emails | Yes |
+| `issued/*.pdf` | Per-recipient, deliver individually | Yes |
+| `master/emblem_base.png` | Extracted base image, not secret | Yes |
+| `leaktrace.py`, `README.md`, etc. | Public | No — tracked |
+
+On `init`, `config.yaml` is automatically `chmod 600`. Back it up separately. Losing it breaks your ability to forge-check or re-attribute.
+
+---
+
+## Legal / compliance notes
+
+**Disclose the watermark.** On the cover of any document you leaktrace, add one sentence:
+
+> *"This copy is uniquely watermarked for leak attribution."*
+
+That one line:
+- Makes tracking **lawful** under GDPR, India DPDP Act 2023, and CCPA (legitimate interest + disclosed)
+- Deters the vast majority of casual leaks (people who know watermarking is in play simply don't leak)
+- Doesn't reduce forensic strength — leakers rarely know *which* markers are used or *how* to strip them
+
+---
+
+## Limitations
+
+- **Manual retyping** kills every text-based marker; image-LSB survives only if the leaker leaves diagrams intact.
+- **Low-res re-screenshot of every page** kills LSB + metadata, but the visible footer survives unless cropped.
+- **LLM summaries** contain none of your content by definition — nothing to attribute.
+
+`leaktrace` doesn't stop determined leakers with unlimited effort. It makes attribution **cheap for you** and stripping **expensive for them**.
+
+---
+
+## Built for
+
+Industry whitepapers, NDA-restricted reports, regulatory submissions, partner briefings, M&A data rooms — anywhere you need public or semi-public distribution with forensic accountability.
+
+First used on the TASAF (Telecom AI Secure Adoption Framework) whitepaper.
+
+---
 
 ## License
 
-MIT. Use at your own risk; no warranty expressed or implied.
+MIT. See [LICENSE](LICENSE). No warranty, express or implied — use at your own risk.
